@@ -471,12 +471,49 @@
     }
 
     let state = loadState();
-    let session = null; // { role: 'dosen'|'mahasiswa', npm?: string, nama?: string, startedAt: number }
+    let session = null;
     let timerInterval = null;
+    let serverInitialized = false;
+    let adminPinForApi = "";
 
-    function saveState() {
+    async function saveState() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
       renderHeader();
+      if (session?.role !== "dosen" || !adminPinForApi) return;
+      const response = await fetch("/api/admin/state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Admin-Pin": adminPinForApi },
+        body: JSON.stringify(state)
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "Gagal menyimpan data ke server.");
+      serverInitialized = true;
+      if (state.config.pinDosen) adminPinForApi = state.config.pinDosen;
+    }
+
+    async function initializeRemoteState() {
+      const loginButtons = document.querySelectorAll("#formLoginMahasiswa button, #formLoginDosen button");
+      loginButtons.forEach((button) => button.disabled = true);
+      try {
+        const response = await fetch("/api/state", { cache: "no-store" });
+        if (!response.ok) throw new Error("Tidak dapat membaca database server.");
+        const result = await response.json();
+        serverInitialized = !!result.initialized;
+        if (serverInitialized && result.state) {
+          state = {
+            config: { ...DEFAULT_STATE.config, ...(result.state.config || {}), pinDosen: "" },
+            allowedNpm: result.state.allowedNpm || {},
+            questions: Array.isArray(result.state.questions) ? result.state.questions : [],
+            submissions: Array.isArray(result.state.submissions) ? result.state.submissions : []
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        }
+      } catch (error) {
+        showAlert("loginMsg", "warn", "Database server belum dapat dihubungi. Periksa deployment Worker. Data lokal belum diubah.");
+      } finally {
+        loginButtons.forEach((button) => button.disabled = false);
+        renderHeader();
+      }
     }
 
     function formatHariTanggal(isoDate) {
@@ -552,15 +589,35 @@
     });
 
     // Lecturer Login
-    document.getElementById("formLoginDosen").addEventListener("submit", (e) => {
+    document.getElementById("formLoginDosen").addEventListener("submit", async (e) => {
       e.preventDefault();
       const pin = document.getElementById("dosenPassInput").value;
-      if (pin !== state.config.pinDosen) {
-        showAlert("loginMsg", "err", "PIN Dosen tidak sesuai.");
-        return;
+      try {
+        const response = await fetch("/api/admin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin })
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || !result.ok) {
+          showAlert("loginMsg", "err", "PIN Dosen tidak sesuai atau server belum siap.");
+          return;
+        }
+        adminPinForApi = pin;
+        if (!serverInitialized) {
+          state.config.pinDosen = pin;
+        } else {
+          state.config.pinDosen = pin;
+        }
+        session = { role: "dosen", startedAt: Date.now() };
+        if (!serverInitialized) {
+          await saveState();
+          showAlert("loginMsg", "ok", "Data dari browser laptop berhasil dipindahkan ke database pusat.");
+        }
+        enterDosen();
+      } catch (error) {
+        showAlert("loginMsg", "err", "Tidak dapat menghubungi server: " + escapeHtml(error.message));
       }
-      session = { role: "dosen", startedAt: Date.now() };
-      enterDosen();
     });
 
     document.getElementById("btnLogout").addEventListener("click", () => {
@@ -607,7 +664,7 @@
       document.getElementById("cfgWebhook").value = c.webhookUrl;
     }
 
-    document.getElementById("btnSaveConfig").addEventListener("click", () => {
+    document.getElementById("btnSaveConfig").addEventListener("click", async () => {
       state.config = {
         matkul: document.getElementById("cfgMatkul").value.trim() || DEFAULT_STATE.config.matkul,
         kelas: document.getElementById("cfgKelas").value.trim() || "-",
@@ -618,8 +675,12 @@
         pinDosen: document.getElementById("cfgPinDosen").value || "DOSEN2026",
         webhookUrl: document.getElementById("cfgWebhook").value.trim()
       };
-      saveState();
-      showAlert("dosenAlert", "ok", "Pengaturan ujian berhasil disimpan.");
+      try {
+        await saveState();
+        showAlert("dosenAlert", "ok", "Pengaturan ujian berhasil disimpan ke database pusat.");
+      } catch (error) {
+        showAlert("dosenAlert", "err", escapeHtml(error.message));
+      }
     });
 
     document.getElementById("btnCopyShareLink").addEventListener("click", async () => {
@@ -636,10 +697,13 @@
       }
     });
 
-    document.getElementById("btnResetConfig").addEventListener("click", () => {
+    document.getElementById("btnResetConfig").addEventListener("click", async () => {
       if (!confirm("Reset semua pengaturan, daftar NPM, dan soal ke bawaan?")) return;
       state = structuredClone(DEFAULT_STATE);
-      saveState();
+      try { await saveState(); } catch (error) {
+        showAlert("dosenAlert", "err", escapeHtml(error.message));
+        return;
+      }
       fillConfigForm();
       fillNpmForm();
       renderQuestionEditor();
@@ -654,7 +718,7 @@
       document.getElementById("npmListInput").value = lines.join("\n");
     }
 
-    document.getElementById("btnSaveNpm").addEventListener("click", () => {
+    document.getElementById("btnSaveNpm").addEventListener("click", async () => {
       const raw = document.getElementById("npmListInput").value;
       const tokens = raw.split(/\n|,/).map((s) => s.trim()).filter(Boolean);
       const map = {};
@@ -666,8 +730,12 @@
         map[npm] = nama;
       }
       state.allowedNpm = map;
-      saveState();
-      showAlert("dosenAlert", "ok", `Berhasil menyimpan ${Object.keys(map).length} NPM mahasiswa.`);
+      try {
+        await saveState();
+        showAlert("dosenAlert", "ok", `Berhasil menyimpan ${Object.keys(map).length} NPM mahasiswa ke database pusat.`);
+      } catch (error) {
+        showAlert("dosenAlert", "err", escapeHtml(error.message));
+      }
     });
 
     // Question Editor
@@ -721,7 +789,7 @@
       renderQuestionEditor();
     });
 
-    document.getElementById("btnSaveSoal").addEventListener("click", () => {
+    document.getElementById("btnSaveSoal").addEventListener("click", async () => {
       const boxes = document.querySelectorAll("#soalEditorList .question-box");
       const updated = [];
       boxes.forEach((box, i) => {
@@ -733,8 +801,12 @@
         updated.push({ id: `Q${i + 1}`, type, weight, prompt, keywords });
       });
       state.questions = updated;
-      saveState();
-      showAlert("dosenAlert", "ok", `Berhasil menyimpan ${updated.length} soal.`);
+      try {
+        await saveState();
+        showAlert("dosenAlert", "ok", `Berhasil menyimpan ${updated.length} soal ke database pusat.`);
+      } catch (error) {
+        showAlert("dosenAlert", "err", escapeHtml(error.message));
+      }
     });
 
     // Exam Flow
@@ -869,9 +941,21 @@
       };
 
       state.submissions.push(record);
-      saveState();
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
 
-      let syncStatus = "Tersimpan di penyimpanan lokal browser.";
+      let syncStatus = "Tersimpan lokal; belum tersinkron ke database pusat.";
+      try {
+        const response = await fetch("/api/submissions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(record)
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result.error || "Gagal menyimpan hasil ujian.");
+        syncStatus = "Hasil ujian berhasil disimpan ke database pusat.";
+      } catch (error) {
+        syncStatus = "Sinkronisasi server gagal. Salinan sementara tetap ada di browser ini: " + error.message;
+      }
       if (state.config.webhookUrl) {
         try {
           await fetch(state.config.webhookUrl, {
@@ -880,10 +964,7 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(record)
           });
-          syncStatus = "Terkirim ke Google Apps Script / Spreadsheet (mode no-cors).";
-        } catch {
-          syncStatus = "Gagal mengirim ke Spreadsheet; tersimpan di lokal browser.";
-        }
+        } catch { /* Sinkronisasi D1 tetap menjadi penyimpanan utama. */ }
       }
 
       const resCard = document.getElementById("examResultCard");
@@ -956,10 +1037,13 @@
       URL.revokeObjectURL(url);
     });
 
-    document.getElementById("btnClearResults").addEventListener("click", () => {
+    document.getElementById("btnClearResults").addEventListener("click", async () => {
       if (!confirm("Hapus semua rekap hasil ujian lokal?")) return;
       state.submissions = [];
-      saveState();
+      try { await saveState(); } catch (error) {
+        showAlert("dosenAlert", "err", escapeHtml(error.message));
+        return;
+      }
       renderRekap();
     });
 
@@ -972,6 +1056,7 @@
     }
 
     renderHeader();
+    initializeRemoteState();
   </script>
 </body>
 </html>
